@@ -59,53 +59,59 @@ The entire platform is secured with **strict multi-tenant Firebase Auth & Socket
 flowchart TD
     subgraph Client ["Frontend Layer (React 18)"]
         DASH["Dashboard & Global RAG Chat"]
-        PAGE["Pagination & Past Meetings"]
+        SESS["Live Session & Reconnect Backfill"]
         SUM["Meeting Summary & Local Chat"]
-        WS_C["Socket.IO Client"]
+        WS_C["Authenticated Socket.IO Client"]
     end
 
     subgraph Server ["Backend Core (Node.js & Express)"]
-        API["REST API Router & Auth Resolver"]
+        API["REST API Router (Strict Auth)"]
         LOG["Winston Structured Logger (Trace IDs)"]
-        WS_S["Socket.IO Server"]
+        WS_S["Authenticated Socket.IO Server"]
         BOT["Puppeteer Meet Bot"]
         VAD["Adaptive VAD & Silence Endpointing"]
         WHISPER_ENG["Groq Whisper Translation Pipeline"]
         LLM_ENG["Groq LLaMA + Map-Reduce Engine"]
         RAG["Hybrid BM25 + TF-IDF + RRF RAG"]
+        STORE["Storage Service (Firestore + Drafts)"]
         PDF["Unicode-Safe PDF Generator (pdf-lib)"]
     end
 
     subgraph ExternalCloud ["Cloud & AI Services"]
-        GM["Google Meet Audio Stream"]
+        GM["Google Meet WebRTC Stream"]
         GROQ["Groq Cloud API (Whisper v3 & LLaMA 3.3)"]
         FS["Firebase Firestore Database"]
         FA["Firebase Authentication"]
     end
 
-    GM -->|"WebRTC Audio Stream"| BOT
+    GM -->|"Incoming Audio Tracks"| BOT
     BOT -->|"16kHz PCM16 Chunks"| VAD
     VAD -->|"Silence-Endpointed Speech"| WHISPER_ENG
     WHISPER_ENG -->|"WAV + Prompt Context"| GROQ
     GROQ -->|"Real-Time English Transcript"| WHISPER_ENG
     WHISPER_ENG -->|"Live Transcript Events"| WS_S
-    WS_S -->|"transcript-update"| WS_C
-    WS_C --> SUM
+    WS_S -->|"transcript-update & summary-ready"| WS_C
+    WS_C --> SESS
+    SESS -->|"Reconnect Backfill & Stop"| API
 
-    BOT -->|"Full Meeting Transcript"| LLM_ENG
+    API -->|"Full Transcript on Stop"| LLM_ENG
     LLM_ENG -->|"Single-Pass / Map-Reduce JSON"| GROQ
     GROQ -->|"Structured Summary JSON"| LLM_ENG
-    LLM_ENG -->|"Persist Draft / Saved Record"| FS
+    API -->|"Persist Draft / Saved / Chat History"| STORE
+    STORE -->|"Read / Write Meetings"| FS
 
     DASH -->|"POST /api/chat/global"| API
-    API -->|"Fetch User Meetings"| FS
-    API -->|"Retrieve Top-K Chunks"| RAG
-    RAG -->|"Grounded Context + Citations"| GROQ
+    SUM -->|"POST /api/meetings/:id/chat"| API
+    API -->|"Load Meetings / History"| STORE
+    LLM_ENG -->|"Retrieve Top-K Passages"| RAG
+    RAG -->|"Ranked Chunks"| LLM_ENG
+    LLM_ENG -->|"Grounded Prompts"| GROQ
 
-    API -->|"Read / Save Operations"| FS
-    API -->|"Stream PDF Buffer"| PDF
+    API -->|"Generate PDF"| PDF
     API -.->|"Trace ID Logging"| LOG
-    DASH -->|"Authenticate ID Token"| FA
+    DASH -->|"Firebase ID Token"| FA
+    API -->|"Verify Bearer Token"| FA
+    WS_S -->|"Verify Socket Token"| FA
 ```
 
 ---
