@@ -27,11 +27,11 @@
 
 **MeetScribe** is a production-ready meeting intelligence platform designed to eliminate manual note-taking, break multilingual barriers, and turn team conversations into structured, searchable organizational knowledge.
 
-Powered by an autonomous **Puppeteer** browser bot, MeetScribe joins Google Meet sessions, captures low-latency PCM16 tab audio, filters background silence via Energy Voice Activity Detection (VAD), and streams voice data to **Groq Whisper Large-v3 (`whisper-large-v3`)** to translate speech from **99+ languages directly into fluent English in real-time** (~150ms latency).
+Powered by an autonomous **Puppeteer** browser bot, MeetScribe joins Google Meet sessions, captures low-latency 16kHz PCM16 WebRTC tab audio, filters noise via **Adaptive RMS + ZCR Voice Activity Detection (VAD)** with **silence-triggered endpointing**, and streams speech utterances to **Groq Whisper Large-v3 (`whisper-large-v3`)** with rolling context prompting to translate speech from **99+ languages directly into fluent English in real time**.
 
-Upon session completion, an AI intelligence engine synthesizes executive summaries, decision logs, priority-tagged action items, speaker contribution breakdowns, and sentiment analytics. Everything is persisted in **Firebase Firestore**, backed by **on-the-fly PDF exports**, **public shareable links**, **per-meeting deep-dive AI chat**, and a **Global Cross-Meeting RAG Assistant** on the dashboard.
+Upon session completion, an AI intelligence engine runs single-pass or **Map-Reduce chunked summarization** (for long meetings) to synthesize executive summaries, decision logs, priority-tagged action items, speaker contribution breakdowns, and sentiment analytics. Meetings persist safely in **Firebase Firestore** (starting as crash-safe `draft` records before explicit saving), backed by **Unicode-safe paginated PDF exports**, **explicitly opt-in public share links**, **Firestore-persisted per-meeting AI chat**, and a **Hybrid BM25 + TF-IDF + RRF Cross-Meeting RAG Assistant** on the dashboard.
 
-The entire platform is fully containerized with **Docker & Docker Compose**, verified with **GitHub Actions CI/CD**, and monitored via **Winston structured JSON logging with distributed trace correlation IDs**.
+The entire platform is secured with **strict multi-tenant Firebase Auth & Socket.IO room authorization**, containerized with **Docker & Docker Compose**, verified by **48 Jest & Supertest automated tests** via **GitHub Actions CI/CD**, and monitored with **Winston structured JSON logging and distributed trace correlation IDs**.
 
 ---
 
@@ -39,19 +39,17 @@ The entire platform is fully containerized with **Docker & Docker Compose**, ver
 
 | Feature | Description |
 | :--- | :--- |
-| 🤖 **Autonomous Meet Bot** | Puppeteer-driven bot auto-detects system browsers (Chrome, Brave, Edge), joins Google Meet calls, auto-mutes mic/camera, and captures PCM16 WebRTC tab audio. |
-| 🌐 **99+ Multilingual Speech Translation** | Speaks in **Hindi, Telugu, Tamil, Spanish, French, German, Japanese, Chinese, Arabic, or Hinglish**? Groq Whisper translates the speech **directly into clean English in real-time**. |
-| 🐳 **Full Docker Containerization** | Production-ready multi-stage Docker builds: backend with bundled Chromium for headless Puppeteer, and frontend served via lightweight Alpine Nginx. |
-| 🔄 **Automated CI/CD Pipeline** | GitHub Actions workflow validates every push/PR with backend unit & integration tests, mock Firestore stubbing, frontend builds, and Docker Compose validation. |
-| 📊 **Structured JSON Logging & Tracing** | Enterprise Winston logger emitting standardized JSON with `timestamp`, `level`, `traceId`, `action`, and duration metrics. Automatically attaches `X-Trace-Id` headers. |
-| 🧠 **Global Cross-Meeting Intelligence (RAG)** | Ask natural-language questions across **all past meetings** right from the Dashboard (*"What decisions did we make this month?"*, *"List all tasks assigned to Rahul"*). |
-| 💬 **Per-Meeting Deep-Dive AI Chatbot** | Context-aware assistant on individual meeting summary pages to drill down into exact discussion points and speaker arguments. |
-| 📝 **Executive-Grade AI Summaries** | Comprehensive multi-paragraph overviews, exhaustive key decisions with rationale, and actionable tasks with priority badges (`high`, `medium`, `low`). |
-| 👥 **Speaker Contribution Breakdown** | Identifies participants via Google Meet DOM scrapers & acoustic diarization, detailing each person's arguments and key contributions. |
-| 📄 **One-Click PDF Reports** | Generates client-ready, multi-page paginated PDF documents on-the-fly using `pdf-lib` without third-party PDF service dependencies. |
-| 🔗 **Shareable Public Links** | Generates secure, read-only share URLs allowing external stakeholders to review summaries without requiring login. |
-| 📑 **LeetCode-Style Dashboard Pagination** | Clean 5-meetings-per-page pagination with quick `‹ Prev` / `Next ›` controls and active page tracking. |
-| ⚡ **Zero-Card Free Cloud Processing** | Runs 100% on free-tier services (Groq Cloud + Firebase) with **zero credit card requirements** and zero local GPU hardware strain. |
+| 🤖 **Meet Bot & WebRTC Hook** | Puppeteer bot auto-detects system browsers (Chrome, Brave, Edge), hooks `RTCPeerConnection` audio tracks in an isolated temp profile, and auto-cleans processes/profiles on exit or crash. |
+| 🎙️ **Adaptive VAD & Endpointing** | Adaptive RMS + Zero-Crossing Rate (ZCR) noise-floor tracking and silence-triggered endpointing (500ms trailing silence flush, pre-roll, 6s overlap tail) avoid chopping words mid-sentence. |
+| 🌐 **99+ Multilingual Speech Translation** | Speaks in **Hindi, Telugu, Tamil, Spanish, French, German, Japanese, Chinese, Arabic, or Hinglish**? Groq Whisper translates speech **directly into clean English** with rolling context prompting and hallucination filtering. |
+| 🧠 **Hybrid Cross-Meeting RAG** | **BM25 + TF-IDF Cosine Similarity + Reciprocal Rank Fusion (RRF)** retrieves top-$K$ relevant summary and verbatim transcript passages across saved meetings with source citations. |
+| 📑 **Map-Reduce Long-Meeting Summaries** | Automatically switches to chunked **Map-Reduce** summarization for long transcripts (`>14k` chars) with strict JSON schema normalization and `429` exponential backoff. |
+| 💬 **Persisted Sliding-Window Chat** | Per-meeting AI chatbot persists conversation history in Firestore across restarts, bounds LLM context to a sliding window, and falls back to RAG chunks on huge transcripts. |
+| 🔒 **Multi-Tenant Auth & Socket Isolation** | Enforced Firebase ID token verification on all REST endpoints and Socket.IO handshakes, strict `userId` Firestore scoping, and automatic reconnect transcript backfill. |
+| 📄 **Unicode-Safe Wrapped PDFs** | Generates multi-page A4 PDF reports on the fly using `pdf-lib` with WinAnsi Unicode sanitization and proper word wrapping for long tasks and titles. |
+| 🔗 **Opt-In Public Share Links** | Meetings remain private until the owner generates a share link (`isShared: true`), opening a read-only `/share/:sessionId` view without requiring login. |
+| 🐳 **Docker & GitHub Actions CI** | Backend image with bundled Chromium + Alpine Nginx frontend image, validated alongside **48 Jest & Supertest tests** on every push/PR to `master`. |
+| 📊 **Structured JSON Logging & Tracing** | Enterprise Winston logger emitting standardized JSON with `timestamp`, `level`, `traceId`, `action`, and latency metrics (`X-Trace-Id` response headers). |
 
 ---
 
@@ -71,10 +69,11 @@ flowchart TD
         LOG["Winston Structured Logger (Trace IDs)"]
         WS_S["Socket.IO Server"]
         BOT["Puppeteer Meet Bot"]
-        VAD["Voice Activity Detector (VAD)"]
+        VAD["Adaptive VAD & Silence Endpointing"]
         WHISPER_ENG["Groq Whisper Translation Pipeline"]
-        LLM_ENG["Groq LLaMA Intelligence Engine"]
-        PDF["PDF Generator (pdf-lib)"]
+        LLM_ENG["Groq LLaMA + Map-Reduce Engine"]
+        RAG["Hybrid BM25 + TF-IDF + RRF RAG"]
+        PDF["Unicode-Safe PDF Generator (pdf-lib)"]
     end
 
     subgraph ExternalCloud ["Cloud & AI Services"]
@@ -85,22 +84,23 @@ flowchart TD
     end
 
     GM -->|"WebRTC Audio Stream"| BOT
-    BOT -->|"PCM16 Audio Chunks"| VAD
-    VAD -->|"Active Voice Audio"| WHISPER_ENG
-    WHISPER_ENG -->|"Audio Translation Stream"| GROQ
+    BOT -->|"16kHz PCM16 Chunks"| VAD
+    VAD -->|"Silence-Endpointed Speech"| WHISPER_ENG
+    WHISPER_ENG -->|"WAV + Prompt Context"| GROQ
     GROQ -->|"Real-Time English Transcript"| WHISPER_ENG
     WHISPER_ENG -->|"Live Transcript Events"| WS_S
     WS_S -->|"transcript-update"| WS_C
     WS_C --> SUM
 
     BOT -->|"Full Meeting Transcript"| LLM_ENG
-    LLM_ENG -->|"JSON Mode Prompting"| GROQ
+    LLM_ENG -->|"Single-Pass / Map-Reduce JSON"| GROQ
     GROQ -->|"Structured Summary JSON"| LLM_ENG
-    LLM_ENG -->|"Persist Meeting Data"| FS
+    LLM_ENG -->|"Persist Draft / Saved Record"| FS
 
     DASH -->|"POST /api/chat/global"| API
-    API -->|"Fetch All User Meetings"| FS
-    API -->|"Multi-Meeting Reasoning"| GROQ
+    API -->|"Fetch User Meetings"| FS
+    API -->|"Retrieve Top-K Chunks"| RAG
+    RAG -->|"Grounded Context + Citations"| GROQ
 
     API -->|"Read / Save Operations"| FS
     API -->|"Stream PDF Buffer"| PDF
@@ -121,10 +121,10 @@ flowchart TD
 
 ### **Backend**
 - **Runtime**: Node.js (v18+) & Express.js
-- **Browser Automation**: Puppeteer (Auto-detects Chrome, Brave, and Edge on Windows/Linux/macOS)
-- **Speech-to-Text & Translation**: Groq Whisper Large-v3 (`whisper-large-v3` via `/v1/audio/translations`)
-- **Language Models**: Groq Cloud (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`) with automatic fallback routing
-- **AI Orchestration**: LangChain, Direct Groq API in native JSON Object Mode
+- **Browser Automation**: Puppeteer (Auto-detects Chrome, Brave, and Edge on Windows/Linux/macOS; hooks `RTCPeerConnection`, captions `MutationObserver`, and `[data-self-name]`)
+- **Audio Processing**: 16kHz Mono PCM16 conversion, Adaptive RMS + ZCR VAD, Silence-Triggered Endpointing, 44-byte in-memory RIFF/WAV encoding
+- **Speech-to-Text & Translation**: Groq Whisper Large-v3 (`whisper-large-v3` via `/v1/audio/translations`) with rolling context prompting and hallucination filtering
+- **Language Models & RAG**: Groq Cloud (`llama-3.3-70b-versatile`, `llama-3.1-8b-instant`) via direct REST client with dynamic `/v1/models` discovery, `429` exponential backoff, Map-Reduce summarization, and Hybrid BM25 + TF-IDF + RRF RAG (`ragService.js`)
 - **Database**: Firebase Admin SDK & Google Cloud Firestore
 - **Document Generation**: `pdf-lib`
 - **Observability**: Winston v3 structured JSON logger with correlation IDs
@@ -263,7 +263,7 @@ MeetScribe implements enterprise-grade structured JSON logging powered by **Wins
 
 ## 🧪 Testing
 
-MeetScribe includes automated integration and unit test suites running via **Jest** and **Supertest**:
+MeetScribe includes **4 automated unit & integration test suites (48 tests)** running via **Jest** and **Supertest**:
 
 ```bash
 cd backend
@@ -271,10 +271,10 @@ npm test
 ```
 
 ### What is Tested:
-- **Health & Root Endpoints**: Status codes, content types, and server uptime.
-- **Meeting APIs**: Input validation, 404 handling, and Firestore schema shapes.
-- **Bot Control**: Parameter verification, session validation, and transcript streaming.
-- **Structured Logger**: Winston format transformations, child logger metadata inheritance, and `X-Trace-Id` HTTP header propagation.
+- **Audio Pipeline 2.0 (`audioPipeline.test.js`)**: 44-byte RIFF/WAVE header structure, RMS/ZCR DSP metrics, adaptive noise floor tracking, hallucination/loop filtering, silence-triggered endpointing, max-duration overlap splitting, and `flushPending()`.
+- **AI Engine 2.0 (`aiEngine.test.js`)**: Hybrid BM25 + TF-IDF + RRF chunk retrieval & token budgets, JSON schema normalization, Map-Reduce long-transcript summarization, and Firestore-persisted sliding-window chat history.
+- **API, Security & PDFs (`api.test.js`)**: `401` auth enforcement, cross-user multi-tenant isolation, draft-to-saved lifecycle, explicit opt-in share gating, legacy flat-doc normalization, Unicode-safe wrapped PDF generation, and full `bot/start -> bot/stop -> draft -> save` flow.
+- **Structured Logger (`logger.test.js`)**: Winston JSON formatting, child trace loggers, and `X-Trace-Id` HTTP header propagation.
 - **CI-Safe In-Memory Firestore**: Deterministic tests execute in CI environments without live Firebase credentials.
 
 ---
@@ -320,23 +320,27 @@ meet-scribe/
 │   └── workflows/
 │       └── ci.yml                      # GitHub Actions CI/CD pipeline
 ├── backend/
-│   ├── __tests__/                      # Jest & Supertest automated test suite
-│   │   ├── api.test.js                 # REST API integration tests
+│   ├── __tests__/                      # Jest & Supertest automated test suite (48 tests)
+│   │   ├── aiEngine.test.js            # Hybrid RAG, Map-Reduce & chat persistence tests
+│   │   ├── api.test.js                 # REST API, auth isolation, PDF & lifecycle tests
+│   │   ├── audioPipeline.test.js       # Adaptive VAD, WAV & silence endpointing tests
 │   │   └── logger.test.js              # Structured logger & trace ID unit tests
 │   ├── bot/
-│   │   └── meetBot.js                  # Puppeteer bot + WebRTC capture & Whisper translation
+│   │   ├── audioPipeline.js            # Adaptive RMS+ZCR VAD, endpointing & WAV encoding
+│   │   └── meetBot.js                  # Puppeteer bot, WebRTC hook & Groq Whisper loop
 │   ├── middleware/
-│   │   └── auth.js                     # Firebase Admin SDK & CI-safe mock Firestore
+│   │   └── auth.js                     # Firebase Admin SDK, Socket auth & CI mock Firestore
 │   ├── routes/
-│   │   └── api.js                      # Express REST API routes with trace logging
+│   │   └── api.js                      # Authenticated REST routes with trace logging
 │   ├── services/
-│   │   ├── langchainService.js         # Groq LLM summarization, translation & RAG chat
-│   │   └── storageService.js           # Firestore operations & PDF generator
+│   │   ├── langchainService.js         # Groq REST client, Map-Reduce & chat orchestration
+│   │   ├── ragService.js               # Hybrid BM25 + TF-IDF + RRF retrieval engine
+│   │   └── storageService.js           # Firestore CRUD, legacy normalizer & Unicode-safe PDF
 │   ├── utils/
 │   │   └── logger.js                   # Winston structured logger & request tracing
 │   ├── app.js                          # Express app export for testing
-│   ├── server.js                       # Server entry point & Socket.IO listeners
-│   ├── Dockerfile                      # Multi-stage backend container with Chromium
+│   ├── server.js                       # HTTP server, authenticated Socket.IO & /api/share
+│   ├── Dockerfile                      # Backend container with system Chromium
 │   ├── .dockerignore
 │   └── package.json
 ├── frontend/
@@ -351,9 +355,9 @@ meet-scribe/
 │   │   │   └── AuthContext.jsx         # Firebase user authentication state
 │   │   ├── pages/
 │   │   │   ├── Dashboard.jsx           # Main dashboard with pagination (5/page)
-│   │   │   ├── Session.jsx             # Live recording & interim transcript view
-│   │   │   ├── Summary.jsx             # Tabbed executive meeting report & PDF
-│   │   │   ├── PublicSummary.jsx       # Public shareable view
+│   │   │   ├── Session.jsx             # Live recording & reconnect transcript backfill
+│   │   │   ├── Summary.jsx             # Tabbed executive meeting report, Save & PDF
+│   │   │   ├── Share.jsx               # Public opt-in read-only share view
 │   │   │   └── Login.jsx               # User authentication
 │   │   ├── styles/
 │   │   │   └── main.css                # Glassmorphic design system
@@ -375,9 +379,10 @@ meet-scribe/
 ## 🔒 Security & Privacy
 
 - **Protected Credentials**: Protected via `.gitignore`. Service accounts, private keys, and `.env` files are never tracked in version control.
-- **Ephemeral Sandbox**: Each browser bot instance operates in a sandboxed, temporary profile that is automatically purged upon session completion.
-- **Token Verification**: User endpoints are guarded by Firebase Authentication Bearer token validation and multi-tenant isolation.
-- **CI Safety**: Automated CI tests utilize local in-memory stubs, ensuring zero external network leaks or credential dependencies.
+- **Ephemeral Sandbox**: Each browser bot instance operates in an isolated temporary profile that is automatically purged on exit, timeout, or unexpected browser disconnect.
+- **Strict Auth & Multi-Tenant Isolation**: All `/api/*` endpoints and Socket.IO room joins require verified Firebase ID tokens and enforce strict `userId` ownership across active sessions, drafts, saved meetings, PDFs, and chat history.
+- **Opt-In Public Sharing**: `/api/share/:sessionId` only serves meetings explicitly marked `isShared: true` by their owner.
+- **CI Safety**: Automated CI tests utilize an offline in-memory Firestore stub (`CI=true`), ensuring zero external network leaks or credential dependencies.
 
 ---
 
