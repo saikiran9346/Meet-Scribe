@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { useApi } from "../hooks/useApi";
+import { renderChatMessage } from "../utils/formatChat";
 
 export default function MeetingChatbot({ sessionId }) {
   const api = useApi();
@@ -69,7 +70,9 @@ export default function MeetingChatbot({ sessionId }) {
             {msg.role === "assistant" && (
               <div className="chat-bubble__label">AI Scribe</div>
             )}
-            <div className="chat-bubble__content">{msg.content}</div>
+            <div className="chat-bubble__content">
+              {msg.role === "assistant" ? renderChatMessage(msg.content) : msg.content}
+            </div>
           </div>
         ))}
 

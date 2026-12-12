@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { useApi } from "../hooks/useApi";
+import { renderChatMessage } from "../utils/formatChat";
 
 const SUGGESTIONS = [
   "What decisions were made across recent meetings?",
@@ -108,8 +109,8 @@ export default function GlobalMeetingChatbot({ meetingCount = 0 }) {
               {msg.role === "assistant" && (
                 <div className="chat-bubble__label">Global Meeting Intelligence</div>
               )}
-              <div className="chat-bubble__content" style={{ whiteSpace: "pre-wrap" }}>
-                {msg.content}
+              <div className="chat-bubble__content">
+                {msg.role === "assistant" ? renderChatMessage(msg.content) : msg.content}
               </div>
 
               {/* Referenced Meetings */}
