@@ -62,6 +62,10 @@ jobs:
           HEADLESS=true
           EOF
 
+      - name: Verify backend entry syntax
+        working-directory: backend
+        run: node --check server.js && node --check bot/meetBot.js
+
       - name: Run backend tests
         working-directory: backend
         env:

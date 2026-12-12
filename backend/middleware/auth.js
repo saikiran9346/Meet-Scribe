@@ -19,8 +19,9 @@ function createMockFirestore() {
         data: () => data || null,
       };
     },
-    set: async (data) => {
-      store.set(`${colName}/${docId}`, { ...data, id: docId });
+    set: async (data, options = {}) => {
+      const existing = options.merge ? (store.get(`${colName}/${docId}`) || {}) : {};
+      store.set(`${colName}/${docId}`, { ...existing, ...data, id: docId });
       return {};
     },
     delete: async () => {
@@ -76,13 +77,29 @@ function createMockFirestore() {
   };
 }
 
+function loadServiceAccount() {
+  if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    return JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  }
+  const candidatePaths = [
+    path.resolve(__dirname, "..", "..", "serviceAccount.json"),
+    path.resolve(__dirname, "..", "serviceAccount.json"),
+  ];
+  for (const candidate of candidatePaths) {
+    try {
+      return require(candidate);
+    } catch (_) {}
+  }
+  throw new Error("serviceAccount.json not found and FIREBASE_SERVICE_ACCOUNT_JSON is not set");
+}
+
 // In CI / test environment, use mock database directly to avoid hanging network calls
 if (isCI) {
   console.log("ℹ️ CI/Test environment detected — using mock in-memory Firestore");
   db = createMockFirestore();
 } else {
   try {
-    const serviceAccount = require(path.resolve(__dirname, "..", "..", "serviceAccount.json"));
+    const serviceAccount = loadServiceAccount();
 
     // Check if it is a placeholder/mock credentials file
     if (
@@ -110,6 +127,31 @@ if (isCI) {
   }
 }
 
+function parseTestUser(token) {
+  if (!isCI) return null;
+  if (token === "test-token") {
+    return { uid: "test-user", email: "test@example.com" };
+  }
+  if (token && token.startsWith("test-token-")) {
+    const uid = token.slice("test-token-".length).trim();
+    if (uid) return { uid, email: `${uid}@example.com` };
+  }
+  return null;
+}
+
+async function verifySocketToken(token) {
+  if (!token || token === "null" || token === "undefined") {
+    throw new Error("No token provided");
+  }
+  const testUser = parseTestUser(token);
+  if (testUser) return testUser;
+
+  if (!admin.apps.length) {
+    throw new Error("Authentication service unavailable");
+  }
+  return await admin.auth().verifyIdToken(token);
+}
+
 const verifyToken = async (req, res, next) => {
   const header = req.headers.authorization;
   if (!header?.startsWith("Bearer ")) {
@@ -117,23 +159,26 @@ const verifyToken = async (req, res, next) => {
   }
 
   const token = header.split("Bearer ")[1];
-  if (isCI || token === "test-token") {
-    req.user = { uid: "test-user", email: "test@example.com" };
+  if (!token || token === "null" || token === "undefined") {
+    return res.status(401).json({ error: "No token provided" });
+  }
+
+  const testUser = parseTestUser(token);
+  if (testUser) {
+    req.user = testUser;
     return next();
   }
 
   try {
-    if (admin.apps.length) {
-      req.user = await admin.auth().verifyIdToken(token);
-      next();
-    } else {
-      req.user = { uid: "test-user" };
-      next();
+    if (!admin.apps.length) {
+      return res.status(503).json({ error: "Authentication service unavailable" });
     }
+    req.user = await admin.auth().verifyIdToken(token);
+    return next();
   } catch (err) {
     console.error("Auth error:", err.message);
-    res.status(401).json({ error: "Invalid token" });
+    return res.status(401).json({ error: "Invalid token" });
   }
 };
 
-module.exports = { verifyToken, admin, db };
+module.exports = { verifyToken, verifySocketToken, admin, db };

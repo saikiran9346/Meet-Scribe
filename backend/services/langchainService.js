@@ -1,7 +1,14 @@
+const { retrieveRelevantChunks } = require("./ragService");
+
 const chatSessions = new Map();
 
 let cachedGroqModels = null;
 let workingModelName = null;
+
+const SINGLE_PASS_CHAR_LIMIT = 14000;
+const MAP_CHUNK_CHAR_LIMIT = 10000;
+const CHAT_TRANSCRIPT_DIRECT_LIMIT = 18000;
+const MAX_CHAT_HISTORY_WINDOW = 10;
 
 // Dynamically discover all active models available on this Groq API Key
 async function getAvailableModels() {
@@ -19,7 +26,6 @@ async function getAvailableModels() {
     if (res.ok) {
       const data = await res.json();
       if (Array.isArray(data.data)) {
-        // Filter out audio/whisper and guard models, keep active text/chat models
         const textModels = data.data
           .map((m) => m.id)
           .filter((id) => !id.includes("whisper") && !id.includes("guard") && !id.includes("vision"));
@@ -38,7 +44,6 @@ async function getAvailableModels() {
     console.warn("⚠️ Model discovery error:", err.message);
   }
 
-  // Fallback list if discovery endpoint fails
   return [
     "llama-3.3-70b-versatile",
     "llama-3.1-8b-instant",
@@ -47,7 +52,7 @@ async function getAvailableModels() {
   ];
 }
 
-async function callGroqAPI(messages, jsonMode = false) {
+async function callGroqAPI(messages, jsonMode = false, maxRetriesPerModel = 2) {
   if (!process.env.GROQ_API_KEY) {
     throw new Error("GROQ_API_KEY is not set in environment variables");
   }
@@ -61,100 +66,148 @@ async function callGroqAPI(messages, jsonMode = false) {
   let lastError = null;
 
   for (const model of modelsToTry) {
-    try {
-      const payload = {
-        model,
-        messages,
-        temperature: 0.2,
-      };
-      if (jsonMode) {
-        payload.response_format = { type: "json_object" };
-      }
+    for (let attempt = 0; attempt <= maxRetriesPerModel; attempt++) {
+      try {
+        const payload = {
+          model,
+          messages,
+          temperature: 0.2,
+        };
+        if (jsonMode) {
+          payload.response_format = { type: "json_object" };
+        }
 
-      const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-        },
-        body: JSON.stringify(payload),
-      });
+        const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+          },
+          body: JSON.stringify(payload),
+        });
 
-      if (res.ok) {
-        const data = await res.json();
-        const content = data.choices?.[0]?.message?.content;
-        if (content) {
-          workingModelName = model; // Cache the confirmed working model
-          return content;
+        if (res.ok) {
+          const data = await res.json();
+          const content = data.choices?.[0]?.message?.content;
+          if (content) {
+            workingModelName = model;
+            return content;
+          }
+        }
+
+        const errText = await res.text();
+        if ((res.status === 429 || res.status >= 500) && attempt < maxRetriesPerModel) {
+          const delayMs = 350 * Math.pow(2, attempt);
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
+
+        console.warn(`⚠️ Groq model '${model}' rejected (${res.status}):`, errText.substring(0, 150));
+        lastError = new Error(`Groq ${model} error: ${errText}`);
+        break;
+      } catch (err) {
+        lastError = err;
+        if (attempt < maxRetriesPerModel) {
+          await new Promise((r) => setTimeout(r, 300 * Math.pow(2, attempt)));
         }
       }
-
-      const errText = await res.text();
-      console.warn(`⚠️ Groq model '${model}' rejected (${res.status}):`, errText.substring(0, 150));
-      lastError = new Error(`Groq ${model} error: ${errText}`);
-    } catch (err) {
-      lastError = err;
     }
   }
 
   throw lastError || new Error("Failed to communicate with Groq API");
 }
 
-async function translateToEnglish(text) {
-  if (!text || typeof text !== "string" || !text.trim()) return text;
-  try {
-    const messages = [
-      {
-        role: "system",
-        content: `You are an ultra-fast speech translator for real-time meeting transcripts.
-If the input text is in any language other than English (e.g. Hindi, Telugu, Tamil, Bengali, Marathi, Spanish, French, German, Japanese, Chinese, Arabic, Hinglish, etc.) or mixed multilingual speech, translate it into natural, fluent English.
-If the input text is already in English, output the exact same text without changing its meaning.
-Output ONLY the translated English text. Do NOT add quotation marks, explanations, notes, or conversational filler.`
-      },
-      {
-        role: "user",
-        content: text.trim()
-      }
-    ];
-
-    const translated = await callGroqAPI(messages, false);
-    return translated.trim().replace(/^["']|["']$/g, "").trim() || text;
-  } catch (err) {
-    console.warn("Translation fallback warning:", err.message);
-    return text;
-  }
-}
-
 function formatTranscript(entries) {
-  return entries.map((e) => `[${e.speaker}]: ${e.text}`).join("\n");
+  return (entries || []).map((e) => `[${e.speaker || "Speaker"}]: ${e.text || ""}`).join("\n");
 }
 
-async function summarizeTranscript(transcriptEntries) {
-  const text = formatTranscript(transcriptEntries);
-  if (!text.trim()) throw new Error("Transcript is empty");
+/**
+ * Validates and normalizes LLM summary JSON output so missing/malformed fields
+ * never break downstream UI or PDF generation.
+ */
+function normalizeSummarySchema(raw) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  const validSentiments = new Set(["positive", "neutral", "mixed", "negative"]);
+  const validPriorities = new Set(["high", "medium", "low"]);
 
-  const messages = [
-    {
-      role: "system",
-      content: `You are an elite executive AI chief-of-staff and meeting intelligence specialist for MeetScribe.
-Your job is to thoroughly analyze meeting transcripts and generate rich, comprehensive, deeply detailed meeting intelligence.
+  const sentiment = String(obj.sentiment || "neutral").toLowerCase();
 
-CRITICAL INSTRUCTIONS:
-1. "overview": Write a comprehensive, detailed 2-3 paragraph executive summary. Detail the full background context, the main topics and debates explored in depth, key arguments raised, important nuances, and the final outcomes or consensus reached. Do NOT write a brief 1-line summary — make it informative and detailed.
-2. "keyDecisions": Provide an exhaustive list of EVERY decision, consensus, technical architecture choice, agreement, policy change, or timeline decided during the conversation.
-3. "actionItems": Extract all concrete tasks, assignments, deliverables, and follow-ups mentioned in the discussion with specific task descriptions, designated owners, and priority levels ("high", "medium", "low").
-4. "speakerBreakdown": For each unique speaker who participated, provide a detailed summary of their specific contributions, ideas shared, questions asked, and points argued.
-5. "sentiment": One of "positive", "neutral", "mixed", "negative".
-6. "sentimentReason": 1-2 detailed sentences explaining why this sentiment was chosen based on speaker tones and interactions.
-7. "duration": Estimated duration of the meeting based on the discussion length.
+  return {
+    title: typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "Meeting Summary",
+    overview:
+      typeof obj.overview === "string" && obj.overview.trim()
+        ? obj.overview.trim()
+        : "Summary generated from transcript.",
+    keyDecisions: Array.isArray(obj.keyDecisions)
+      ? obj.keyDecisions.map((d) => String(d || "").trim()).filter(Boolean)
+      : [],
+    actionItems: Array.isArray(obj.actionItems)
+      ? obj.actionItems
+          .filter((a) => a && typeof a === "object" && String(a.task || "").trim())
+          .map((a) => ({
+            task: String(a.task).trim(),
+            owner: String(a.owner || "Team").trim() || "Team",
+            priority: validPriorities.has(String(a.priority || "").toLowerCase())
+              ? String(a.priority).toLowerCase()
+              : "medium",
+          }))
+      : [],
+    speakerBreakdown: Array.isArray(obj.speakerBreakdown)
+      ? obj.speakerBreakdown
+          .filter((s) => s && typeof s === "object" && String(s.speaker || "").trim())
+          .map((s) => ({
+            speaker: String(s.speaker).trim(),
+            summary: String(s.summary || "").trim(),
+          }))
+      : [],
+    sentiment: validSentiments.has(sentiment) ? sentiment : "neutral",
+    sentimentReason:
+      typeof obj.sentimentReason === "string" && obj.sentimentReason.trim()
+        ? obj.sentimentReason.trim()
+        : "Meeting concluded.",
+    duration:
+      typeof obj.duration === "string" && obj.duration.trim()
+        ? obj.duration.trim()
+        : "approx 5 mins",
+  };
+}
 
-You MUST return a valid JSON object matching this exact schema:
+/**
+ * Splits long transcript entry lists into overlapping character-bounded chunks
+ * for Map-Reduce summarization.
+ */
+function chunkTranscriptEntries(entries = [], maxChars = MAP_CHUNK_CHAR_LIMIT, overlapEntries = 2) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const chunks = [];
+  let i = 0;
+
+  while (i < entries.length) {
+    const slice = [];
+    let chars = 0;
+    let j = i;
+
+    while (j < entries.length) {
+      const line = `[${entries[j].speaker || "Speaker"}]: ${entries[j].text || ""}\n`;
+      if (slice.length > 0 && chars + line.length > maxChars) break;
+      slice.push(entries[j]);
+      chars += line.length;
+      j++;
+    }
+
+    chunks.push(slice);
+    if (j >= entries.length) break;
+    i = Math.max(i + 1, j - overlapEntries);
+  }
+
+  return chunks;
+}
+
+const SUMMARY_JSON_SCHEMA_PROMPT = `You MUST return a valid JSON object matching this exact schema:
 {
   "title": "Clear, Professional Meeting Title (5-8 words)",
   "overview": "Comprehensive 2-3 paragraph executive summary covering full context, detailed discussions, outcomes, and implications.",
   "keyDecisions": [
-    "Detailed decision 1 with context and reasoning",
-    "Detailed decision 2 with context and reasoning"
+    "Detailed decision 1 with context and reasoning"
   ],
   "actionItems": [
     { "task": "Comprehensive description of task to execute", "owner": "Assigned Person or Team", "priority": "high" }
@@ -165,34 +218,95 @@ You MUST return a valid JSON object matching this exact schema:
   "sentiment": "positive",
   "sentimentReason": "Thorough justification of the meeting atmosphere and dynamics.",
   "duration": "Estimated meeting duration"
-}`
-    },
-    {
-      role: "user",
-      content: `Here is the full meeting transcript:\n\n${text}\n\nGenerate the comprehensive, in-depth executive analysis in valid JSON now:`
-    }
-  ];
+}`;
+
+async function summarizeTranscript(transcriptEntries) {
+  const fullText = formatTranscript(transcriptEntries);
+  if (!fullText.trim()) throw new Error("Transcript is empty");
 
   try {
-    const response = await callGroqAPI(messages, true);
-    const parsed = JSON.parse(response);
-    return parsed;
+    // Single-pass summarization for standard meetings
+    if (fullText.length <= SINGLE_PASS_CHAR_LIMIT) {
+      const messages = [
+        {
+          role: "system",
+          content: `You are an elite executive AI chief-of-staff and meeting intelligence specialist for MeetScribe.
+Your job is to thoroughly analyze meeting transcripts and generate rich, comprehensive, deeply detailed meeting intelligence.
+
+CRITICAL INSTRUCTIONS:
+1. "overview": Write a comprehensive, detailed 2-3 paragraph executive summary.
+2. "keyDecisions": Provide an exhaustive list of EVERY decision, consensus, technical architecture choice, agreement, or timeline decided.
+3. "actionItems": Extract all concrete tasks, owners, and priority levels ("high", "medium", "low").
+4. "speakerBreakdown": Summarize each participant's contributions, ideas, and arguments.
+5. "sentiment": One of "positive", "neutral", "mixed", "negative".
+6. "sentimentReason": 1-2 sentences justifying the sentiment.
+7. "duration": Estimated duration based on discussion length.
+
+${SUMMARY_JSON_SCHEMA_PROMPT}`,
+        },
+        {
+          role: "user",
+          content: `Here is the full meeting transcript:\n\n${fullText}\n\nGenerate the comprehensive, in-depth executive analysis in valid JSON now:`,
+        },
+      ];
+
+      const response = await callGroqAPI(messages, true);
+      return normalizeSummarySchema(JSON.parse(response));
+    }
+
+    // Map-Reduce pipeline for long meetings (> 14,000 chars)
+    const entryChunks = chunkTranscriptEntries(transcriptEntries, MAP_CHUNK_CHAR_LIMIT, 2);
+    const partialSummaries = [];
+
+    for (let idx = 0; idx < entryChunks.length; idx++) {
+      const chunkText = formatTranscript(entryChunks[idx]);
+      const mapMessages = [
+        {
+          role: "system",
+          content: `You are analyzing Segment ${idx + 1} of ${entryChunks.length} of a long meeting transcript.
+Extract every important topic, decision, action item (with owner and priority), and speaker contribution from THIS segment only.
+Return valid JSON:
+{
+  "segmentOverview": "Detailed summary of this segment",
+  "keyDecisions": ["..."],
+  "actionItems": [{ "task": "...", "owner": "...", "priority": "medium" }],
+  "speakerBreakdown": [{ "speaker": "...", "summary": "..." }],
+  "sentiment": "positive|neutral|mixed|negative"
+}`,
+        },
+        {
+          role: "user",
+          content: `Segment ${idx + 1}/${entryChunks.length}:\n\n${chunkText}`,
+        },
+      ];
+
+      const mapRes = await callGroqAPI(mapMessages, true);
+      partialSummaries.push(JSON.parse(mapRes));
+    }
+
+    const reduceMessages = [
+      {
+        role: "system",
+        content: `You are an elite executive AI chief-of-staff synthesizing ${partialSummaries.length} sequential meeting segment summaries into ONE cohesive final meeting intelligence report.
+Deduplicate overlapping decisions and action items from chunk boundaries, merge each speaker's contributions across the whole meeting, and write a unified executive overview.
+
+${SUMMARY_JSON_SCHEMA_PROMPT}`,
+      },
+      {
+        role: "user",
+        content: `Segment summaries:\n\n${JSON.stringify(partialSummaries, null, 2)}\n\nProduce the final unified JSON report now:`,
+      },
+    ];
+
+    const finalRes = await callGroqAPI(reduceMessages, true);
+    return normalizeSummarySchema(JSON.parse(finalRes));
   } catch (err) {
     console.error("Failed to generate summary:", err.message);
-    return {
-      title: "Meeting Summary",
-      overview: "Summary generated from transcript.",
-      keyDecisions: [],
-      actionItems: [],
-      speakerBreakdown: [],
-      sentiment: "neutral",
-      sentimentReason: "Meeting concluded",
-      duration: "approx 5 mins",
-    };
+    return normalizeSummarySchema({});
   }
 }
 
-function initChatSession(sessionId, transcriptEntries, summaryData) {
+function initChatSession(sessionId, transcriptEntries = [], summaryData = null, initialMessages = []) {
   const transcript = formatTranscript(transcriptEntries);
   const summaryText = summaryData
     ? `Meeting title: ${summaryData.title}\nOverview: ${summaryData.overview}`
@@ -211,25 +325,49 @@ ${transcript}`;
 
   chatSessions.set(sessionId, {
     systemPrompt,
-    messages: [],
-    transcript: transcriptEntries,
+    messages: Array.isArray(initialMessages) ? [...initialMessages] : [],
+    transcript: transcriptEntries || [],
     summary: summaryData,
   });
 
   return true;
 }
 
-async function chatWithMeeting(sessionId, userMessage, transcriptEntries, summaryData) {
+async function chatWithMeeting(sessionId, userMessage, transcriptEntries = [], summaryData = null, initialMessages = []) {
   if (!chatSessions.has(sessionId)) {
-    initChatSession(sessionId, transcriptEntries, summaryData);
+    initChatSession(sessionId, transcriptEntries, summaryData, initialMessages);
   }
 
   const session = chatSessions.get(sessionId);
+  const fullTranscriptText = formatTranscript(session.transcript?.length ? session.transcript : transcriptEntries);
 
+  // If transcript exceeds safe context limit, dynamically retrieve top relevant passages via Hybrid RAG
+  let systemContent = session.systemPrompt;
+  if (fullTranscriptText.length > CHAT_TRANSCRIPT_DIRECT_LIMIT) {
+    const singleMeeting = {
+      sessionId,
+      title: session.summary?.title || summaryData?.title || "Current Meeting",
+      summary: session.summary || summaryData || {},
+      transcript: session.transcript?.length ? session.transcript : transcriptEntries,
+    };
+    const retrieved = retrieveRelevantChunks(userMessage, [singleMeeting], {
+      topK: 6,
+      maxContextChars: 14000,
+      maxChunksPerMeeting: 6,
+    });
+    const retrievedText = retrieved.map((c) => c.content).join("\n\n---\n\n");
+    systemContent = `You are an intelligent meeting assistant for MeetScribe.
+Answer questions ONLY based on the retrieved meeting summary and transcript passages below.
+If something is not covered in these records, say so clearly.
+
+${retrievedText}`;
+  }
+
+  const windowedHistory = session.messages.slice(-MAX_CHAT_HISTORY_WINDOW);
   const apiMessages = [
-    { role: "system", content: session.systemPrompt },
-    ...session.messages,
-    { role: "user", content: userMessage }
+    { role: "system", content: systemContent },
+    ...windowedHistory,
+    { role: "user", content: userMessage },
   ];
 
   const assistantMessage = await callGroqAPI(apiMessages, false);
@@ -251,85 +389,82 @@ async function chatAcrossAllMeetings(userMessage, conversationHistory = [], allM
     };
   }
 
-  // Build structured, rich knowledge context from all meetings
-  const meetingsContext = allMeetings.map((m, idx) => {
-    const title = m.title || "Untitled Meeting";
-    const date = m.createdAt
-      ? new Date(m.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "2-digit", minute: "2-digit" })
-      : "Recent Date";
-    const summary = m.summary || {};
-    const overview = summary.overview || m.overview || "No overview recorded.";
-    const decisions = Array.isArray(summary.keyDecisions) && summary.keyDecisions.length > 0
-      ? summary.keyDecisions.map(d => `  * ${d}`).join("\n")
-      : "  * None recorded";
-    const actions = Array.isArray(summary.actionItems) && summary.actionItems.length > 0
-      ? summary.actionItems.map(a => `  * [Priority: ${a.priority || 'medium'}] ${a.task} (Owner: ${a.owner || 'Team'})`).join("\n")
-      : "  * None recorded";
-    const speakers = Array.isArray(summary.speakerBreakdown) && summary.speakerBreakdown.length > 0
-      ? summary.speakerBreakdown.map(s => `  * ${s.speaker}: ${s.summary}`).join("\n")
-      : "  * Not recorded";
+  // Hybrid BM25 + TF-IDF Cosine + RRF Retrieval across summaries AND transcript excerpts
+  const retrievedChunks = retrieveRelevantChunks(userMessage, allMeetings, {
+    topK: 8,
+    maxContextChars: 16000,
+    maxChunksPerMeeting: 3,
+  });
 
-    return `=== MEETING #${idx + 1}: "${title}" (Session ID: ${m.sessionId}) ===
-Date & Time: ${date}
-Overview:
-${overview}
-
-Decisions Made:
-${decisions}
-
-Action Items:
-${actions}
-
-Speaker Contributions:
-${speakers}`;
-  }).join("\n\n----------------------------------------\n\n");
+  const meetingsContext = retrievedChunks
+    .map((chunk, idx) => `--- RETRIEVED PASSAGE #${idx + 1} (Relevance Score: ${chunk.score}) ---\n${chunk.content}`)
+    .join("\n\n");
 
   const systemPrompt = `You are the Global Cross-Meeting Intelligence Assistant for MeetScribe.
-You have complete access to the user's saved meeting knowledge base.
+You have retrieved the most relevant meeting summaries and verbatim transcript excerpts from the user's meeting knowledge base.
 
 YOUR MISSION:
 1. Synthesize insights across multiple meetings (e.g. tracking how decisions, projects, or topics progressed over time).
-2. Query action items, task ownership, and commitments across all meetings.
-3. Compare perspectives between different meetings or speakers.
-4. Always cite your sources explicitly whenever referencing a meeting, using the format: **[Meeting: "Title" (Date)]**.
+2. Query action items, task ownership, and commitments accurately.
+3. Reference exact speakers and quotes when verbatim transcript excerpts are provided.
+4. Always cite your sources explicitly using the format: **[Meeting: "Title" (Date)]**.
 
 CRITICAL INSTRUCTIONS:
-- Base your answers strictly on the provided meeting records.
-- If information was not discussed in any of the recorded meetings, state that clearly and politely.
-- Format your response with clear markdown headings, bullet points, and bold text for maximum readability.
+- Base your answers strictly on the retrieved meeting records below.
+- If information was not discussed in the retrieved records, state that clearly and politely.
+- Format your response with clear markdown headings, bullet points, and bold text.
 
-USER'S RECORDED MEETINGS KNOWLEDGE BASE:
+RETRIEVED MEETINGS KNOWLEDGE BASE (${retrievedChunks.length} passages):
 ${meetingsContext}`;
 
   const apiMessages = [
     { role: "system", content: systemPrompt },
-    ...conversationHistory.slice(-8).map(msg => ({
+    ...conversationHistory.slice(-8).map((msg) => ({
       role: msg.role === "user" ? "user" : "assistant",
       content: msg.content,
     })),
-    { role: "user", content: userMessage }
+    { role: "user", content: userMessage },
   ];
 
   const assistantAnswer = await callGroqAPI(apiMessages, false);
 
-  // Extract referenced meetings
+  // Extract referenced meetings from citations or retrieved matches
+  const seenIds = new Set();
   const referenced = [];
+
   for (const m of allMeetings) {
     if (
       assistantAnswer.toLowerCase().includes((m.title || "").toLowerCase()) ||
       (m.sessionId && assistantAnswer.includes(m.sessionId))
     ) {
-      referenced.push({
-        sessionId: m.sessionId,
-        title: m.title || "Meeting",
-        createdAt: m.createdAt,
-      });
+      if (!seenIds.has(m.sessionId)) {
+        seenIds.add(m.sessionId);
+        referenced.push({
+          sessionId: m.sessionId,
+          title: m.title || m.summary?.title || "Meeting",
+          createdAt: m.createdAt,
+        });
+      }
+    }
+  }
+
+  if (referenced.length === 0) {
+    for (const chunk of retrievedChunks) {
+      if (chunk.matchCount > 0 && !seenIds.has(chunk.sessionId)) {
+        seenIds.add(chunk.sessionId);
+        referenced.push({
+          sessionId: chunk.sessionId,
+          title: chunk.title || "Meeting",
+          createdAt: chunk.createdAt,
+        });
+      }
     }
   }
 
   return {
     answer: assistantAnswer,
     referencedMeetings: referenced,
+    retrievedCount: retrievedChunks.length,
   };
 }
 
@@ -343,8 +478,9 @@ function clearChatSession(sessionId) {
 }
 
 module.exports = {
-  translateToEnglish,
   summarizeTranscript,
+  normalizeSummarySchema,
+  chunkTranscriptEntries,
   initChatSession,
   chatWithMeeting,
   chatAcrossAllMeetings,

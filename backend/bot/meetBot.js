@@ -4,50 +4,18 @@ const { v4: uuidv4 } = require("uuid");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-
-// Helper: Convert PCM16 buffer to WAV format with 44-byte standard header
-function pcm16ToWav(pcmBuffer, sampleRate = 16000, numChannels = 1) {
-  const byteRate = sampleRate * numChannels * 2;
-  const blockAlign = numChannels * 2;
-  const dataSize = pcmBuffer.length;
-  const header = Buffer.alloc(44);
-
-  header.write("RIFF", 0);
-  header.writeUInt32LE(36 + dataSize, 4);
-  header.write("WAVE", 8);
-  header.write("fmt ", 12);
-  header.writeUInt32LE(16, 16); // Subchunk1Size
-  header.writeUInt16LE(1, 20);  // AudioFormat (PCM)
-  header.writeUInt16LE(numChannels, 22);
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(byteRate, 28);
-  header.writeUInt16LE(blockAlign, 32);
-  header.writeUInt16LE(16, 34); // BitsPerSample
-  header.write("data", 36);
-  header.writeUInt32LE(dataSize, 40);
-
-  return Buffer.concat([header, pcmBuffer]);
-}
-
-// Helper: Simple Energy Voice Activity Detection (VAD) to skip silence
-function hasAudioActivity(pcmBuffer, threshold = 150) {
-  let sum = 0;
-  const numSamples = Math.floor(pcmBuffer.length / 2);
-  if (numSamples === 0) return false;
-  for (let i = 0; i < pcmBuffer.length; i += 2) {
-    const sample = pcmBuffer.readInt16LE(i);
-    sum += Math.abs(sample);
-  }
-  const avg = sum / numSamples;
-  return avg > threshold;
-}
+const {
+  pcm16ToWav,
+  AudioSegmenter,
+  isWhisperHallucination,
+} = require("./audioPipeline");
 
 // Candidate Whisper models and endpoints
 const WHISPER_MODELS = ["whisper-large-v3", "whisper-large-v3-turbo", "distil-whisper-large-v3-en"];
 let workingWhisperModel = WHISPER_MODELS[0];
 let workingWhisperEndpoint = "https://api.groq.com/openai/v1/audio/translations";
 
-async function translateAudioWithWhisper(wavBuffer) {
+async function translateAudioWithWhisper(wavBuffer, promptText = "") {
   if (!process.env.GROQ_API_KEY) {
     console.error("❌ GROQ_API_KEY is missing from environment variables");
     return null;
@@ -72,6 +40,9 @@ async function translateAudioWithWhisper(wavBuffer) {
         formData.append("file", audioBlob, "audio.wav");
         formData.append("model", modelName);
         formData.append("response_format", "json");
+        if (promptText && promptText.trim()) {
+          formData.append("prompt", promptText.trim().slice(-180));
+        }
 
         const response = await fetch(endpoint, {
           method: "POST",
@@ -89,6 +60,11 @@ async function translateAudioWithWhisper(wavBuffer) {
         }
 
         const errText = await response.text();
+        if (response.status === 429) {
+          console.warn(`⏳ Whisper rate-limited (429) on ${modelName}, retrying fallback...`);
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
         if (errText.includes("model_not_found") || errText.includes("does not exist") || response.status === 404) {
           console.warn(`⚠️ Whisper model '${modelName}' at '${endpoint}' not found, trying fallback...`);
           continue;
@@ -105,10 +81,11 @@ async function translateAudioWithWhisper(wavBuffer) {
 }
 
 class MeetBot {
-  constructor(sessionId, meetUrl, io) {
+  constructor(sessionId, meetUrl, io, userId = null) {
     this.sessionId = sessionId;
     this.meetUrl = meetUrl;
     this.io = io;
+    this.userId = userId;
     this.browser = null;
     this.page = null;
     this.transcript = [];
@@ -117,7 +94,8 @@ class MeetBot {
     this._currentSpeaker = null;
     this._lastSpeaker = null;
     this._lastEntryId = null;
-    this._audioBufferList = [];
+    this._segmenter = new AudioSegmenter();
+    this._readySegments = [];
     this._isProcessingAudio = false;
     this._whisperInterval = null;
     this.userDataDir = null;
@@ -156,7 +134,10 @@ class MeetBot {
     this.isRunning = true;
     this.emit("bot-status", { status: "launching", message: "Starting browser..." });
 
-    const browserPath = process.env.CHROME_EXECUTABLE_PATH || this._detectBrowser();
+    const browserPath =
+      process.env.CHROME_EXECUTABLE_PATH ||
+      process.env.PUPPETEER_EXECUTABLE_PATH ||
+      this._detectBrowser();
     if (!browserPath) {
       throw new Error("Chrome or Brave not found. Set CHROME_EXECUTABLE_PATH if needed.");
     }
@@ -166,7 +147,7 @@ class MeetBot {
     console.log("🧪 Launching Chrome with a fresh temp profile:", this.userDataDir);
 
     const launchOptions = {
-      headless: false,
+      headless: process.env.HEADLESS === "true" ? "new" : false,
       userDataDir: this.userDataDir,
       executablePath: browserPath,
       args: [
@@ -188,8 +169,21 @@ class MeetBot {
       ignoreDefaultArgs: ["--enable-automation"],
     };
 
-    this.browser = await puppeteer.launch(launchOptions);
-    this.page = await this.browser.newPage();
+    try {
+      this.browser = await puppeteer.launch(launchOptions);
+      this.browser.on("disconnected", () => {
+        if (this.isRunning) {
+          console.warn("⚠️ Browser disconnected unexpectedly, cleaning up session...");
+          this.isRunning = false;
+          if (this._whisperInterval) {
+            clearInterval(this._whisperInterval);
+            this._whisperInterval = null;
+          }
+          this._cleanupTempProfile();
+          this.emit("bot-status", { status: "stopped", message: "Browser window closed." });
+        }
+      });
+      this.page = await this.browser.newPage();
 
     // Anti-detection
     await this.page.evaluateOnNewDocument(() => {
@@ -231,12 +225,15 @@ class MeetBot {
     });
     this.page.on("error", (err) => console.error("❌ Page error:", err.message));
 
-    // Expose audio chunk receiver
+    // Expose audio chunk receiver (feeds AudioSegmenter for Adaptive VAD + endpointing)
     await this.page.exposeFunction("sendAudioChunk", (base64Chunk) => {
       if (!this.isRunning) return;
       try {
         const buffer = Buffer.from(base64Chunk, "base64");
-        this._audioBufferList.push(buffer);
+        const completed = this._segmenter.pushChunk(buffer);
+        if (completed.length > 0) {
+          this._readySegments.push(...completed);
+        }
       } catch (err) {
         console.error("Audio chunk decode error:", err.message);
       }
@@ -302,6 +299,9 @@ class MeetBot {
           }
 
           src.connect(window._audioProcessor);
+          e.track.addEventListener("ended", () => {
+            try { src.disconnect(); } catch (_) {}
+          });
           console.log(`✅ Track #${window._audioTrackCount} connected`);
         });
         return pc;
@@ -310,8 +310,12 @@ class MeetBot {
       console.log("✅ WebRTC interceptor installed");
     });
 
-    await this._signInToGoogle();
-    await this._joinMeeting();
+      await this._signInToGoogle();
+      await this._joinMeeting();
+    } catch (err) {
+      await this.cleanup();
+      throw err;
+    }
   }
 
   async _signInToGoogle() {
@@ -734,64 +738,62 @@ class MeetBot {
     console.log("✅ Participant scraper started");
   }
 
-  // Groq Whisper Large-v3 Audio Translation Processor
+  // Drain ready speech segments sequentially with Whisper context prompting
+  async _drainReadySegments() {
+    if (this._isProcessingAudio || this._readySegments.length === 0) return;
+    this._isProcessingAudio = true;
+
+    try {
+      while (this._readySegments.length > 0) {
+        const pcmSegment = this._readySegments.shift();
+        if (!pcmSegment || pcmSegment.length === 0) continue;
+
+        const wavBuffer = pcm16ToWav(pcmSegment, 16000, 1);
+        const lastContext = this.transcript
+          .slice(-2)
+          .map((t) => t.text)
+          .join(" ");
+
+        const translatedEnglish = await translateAudioWithWhisper(wavBuffer, lastContext);
+
+        if (translatedEnglish && !isWhisperHallucination(translatedEnglish)) {
+          let speakerName = this._currentSpeaker;
+          if (!speakerName && this.participantNames.length > 0) {
+            speakerName = this.participantNames[0];
+          }
+          if (!speakerName) speakerName = "Speaker 1";
+
+          const entry = {
+            id: uuidv4(),
+            text: translatedEnglish,
+            timestamp: new Date().toISOString(),
+            speaker: speakerName,
+          };
+
+          this.transcript.push(entry);
+          console.log(`📝 [${speakerName}] (Whisper Translated English):`, entry.text);
+          this.emit("transcript-update", { entry, isFinal: true });
+
+          this._currentSpeaker = null;
+        }
+      }
+    } catch (err) {
+      console.error("❌ Audio translation pipeline error:", err.message);
+    } finally {
+      this._isProcessingAudio = false;
+    }
+  }
+
+  // Groq Whisper Large-v3 Audio Translation Processor (Silence-Endpointed)
   _startWhisperAudioProcessor() {
     if (this._whisperInterval) clearInterval(this._whisperInterval);
 
-    console.log("✅ Groq Whisper Large-v3 Translation Engine connected (Translating 99+ languages to English)");
+    console.log("✅ Groq Whisper Large-v3 Translation Engine connected (Adaptive VAD + Silence Endpointing)");
 
-    this._whisperInterval = setInterval(async () => {
-      if (!this.isRunning || this._isProcessingAudio) return;
-      if (this._audioBufferList.length < 8) return; // Wait until ~2.5 seconds of audio chunks accumulate
-
-      this._isProcessingAudio = true;
-      const chunksToProcess = this._audioBufferList.splice(0, this._audioBufferList.length);
-      const combinedPcm = Buffer.concat(chunksToProcess);
-
-      try {
-        // Skip silent audio chunks
-        if (hasAudioActivity(combinedPcm, 150)) {
-          const wavBuffer = pcm16ToWav(combinedPcm, 16000, 1);
-          
-          const translatedEnglish = await translateAudioWithWhisper(wavBuffer);
-
-          if (translatedEnglish && translatedEnglish.length > 1) {
-            // Ignore repetitive silence hallucination phrases common in Whisper
-            const hallucinations = [
-              "thank you", "thanks for watching", "subtitles by", "translated by",
-              "subscribe to my channel", "bye", "you", "the end", "i'm sorry", "..."
-            ];
-            const lower = translatedEnglish.toLowerCase().trim().replace(/[.,!]/g, "");
-            const isHallucination = hallucinations.some(h => lower === h);
-
-            if (!isHallucination) {
-              let speakerName = this._currentSpeaker;
-              if (!speakerName && this.participantNames.length > 0) {
-                speakerName = this.participantNames[0];
-              }
-              if (!speakerName) speakerName = "Speaker 1";
-
-              const entry = {
-                id: uuidv4(),
-                text: translatedEnglish,
-                timestamp: new Date().toISOString(),
-                speaker: speakerName,
-              };
-
-              this.transcript.push(entry);
-              console.log(`📝 [${speakerName}] (Whisper Translated English):`, entry.text);
-              this.emit("transcript-update", { entry, isFinal: true });
-
-              this._currentSpeaker = null;
-            }
-          }
-        }
-      } catch (err) {
-        console.error("❌ Audio translation pipeline error:", err.message);
-      } finally {
-        this._isProcessingAudio = false;
-      }
-    }, 3000);
+    this._whisperInterval = setInterval(() => {
+      if (!this.isRunning) return;
+      this._drainReadySegments();
+    }, 300);
   }
 
   async _cleanupTempProfile() {
@@ -806,17 +808,41 @@ class MeetBot {
     }
   }
 
-  async stop() {
+  async cleanup() {
     this.isRunning = false;
-    if (this._whisperInterval) clearInterval(this._whisperInterval);
+    if (this._whisperInterval) {
+      clearInterval(this._whisperInterval);
+      this._whisperInterval = null;
+    }
     if (this.browser) {
       try {
-        await this.browser.close();
+        if (this.browser.connected) {
+          await this.browser.close();
+        }
       } catch (err) {
         console.warn("⚠️ Error closing browser:", err.message);
+      } finally {
+        this.browser = null;
       }
     }
     await this._cleanupTempProfile();
+  }
+
+  async stop() {
+    this.isRunning = false;
+    if (this._whisperInterval) {
+      clearInterval(this._whisperInterval);
+      this._whisperInterval = null;
+    }
+
+    // Flush any final spoken phrase still buffered before closing
+    const trailing = this._segmenter.flushPending();
+    if (trailing) {
+      this._readySegments.push(trailing);
+    }
+    await this._drainReadySegments();
+
+    await this.cleanup();
     this.emit("bot-status", { status: "stopped", message: "Bot has left the meeting." });
     return this.transcript;
   }

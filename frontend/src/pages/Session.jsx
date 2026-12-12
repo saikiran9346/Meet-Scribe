@@ -37,40 +37,82 @@ export default function Session() {
   const cfg    = STATUS_MAP[status] || STATUS_MAP.launching;
 
   useEffect(() => {
-    const socket = io(BASE, {
-    transports: ["websocket"],   // ✅ FIX
-    withCredentials: false,
-  });
-    socketRef.current = socket;
-    socket.emit("join-session", sessionId);
+    let active = true;
+    let socket = null;
 
-    socket.on("bot-status", ({ status: s, message }) => {
-      setStatus(s);
-      setStatusMsg(message || "");
-    });
+    async function connectSocket() {
+      const token = await auth.currentUser?.getIdToken().catch(() => null);
+      if (!active) return;
 
-    socket.on("transcript-update", ({ entry, text, isFinal }) => {
-      if (isFinal && entry) {
-        setTranscript((prev) => [...prev, entry]);
-        setInterim("");
-      } else if (!isFinal && text) {
-        setInterim(text);
-      }
-    });
+      socket = io(BASE, {
+        transports: ["websocket"],
+        withCredentials: false,
+        auth: { token },
+      });
+      socketRef.current = socket;
 
-    socket.on("summary-ready", ({ sessionId: sid }) => {
-      const targetSessionId = sid || sessionId;
-      console.log("Summary ready event received for:", targetSessionId);
-      setTimeout(() => {
-        navigate(`/summary/${targetSessionId}`, { replace: true });
-      }, 1500);
-    });
-    socket.on("bot-error", ({ message }) => {
-      setStatus("error");
-      setError(message);
-    });
+      socket.on("connect", async () => {
+        socket.emit("join-session", sessionId);
 
-    return () => socket.disconnect();
+        // Backfill any transcript lines missed during initial load or reconnect
+        try {
+          const freshToken = await auth.currentUser?.getIdToken().catch(() => null);
+          const res = await fetch(`${BASE}/api/bot/transcript/${sessionId}`, {
+            headers: freshToken ? { Authorization: `Bearer ${freshToken}` } : {},
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data.transcript) && data.transcript.length > 0) {
+              setTranscript((prev) => {
+                const seen = new Set(prev.map((e) => e.id));
+                const merged = [...prev];
+                for (const entry of data.transcript) {
+                  if (entry?.id && !seen.has(entry.id)) {
+                    seen.add(entry.id);
+                    merged.push(entry);
+                  }
+                }
+                return merged;
+              });
+            }
+          }
+        } catch (_) {}
+      });
+
+      socket.on("bot-status", ({ status: s, message }) => {
+        setStatus(s);
+        setStatusMsg(message || "");
+      });
+
+      socket.on("transcript-update", ({ entry, text, isFinal }) => {
+        if (isFinal && entry) {
+          setTranscript((prev) => (prev.some((e) => e.id === entry.id) ? prev : [...prev, entry]));
+          setInterim("");
+        } else if (!isFinal && text) {
+          setInterim(text);
+        }
+      });
+
+      socket.on("summary-ready", ({ sessionId: sid }) => {
+        const targetSessionId = sid || sessionId;
+        console.log("Summary ready event received for:", targetSessionId);
+        setTimeout(() => {
+          navigate(`/summary/${targetSessionId}`, { replace: true });
+        }, 1500);
+      });
+
+      socket.on("bot-error", ({ message }) => {
+        setStatus("error");
+        setError(message);
+      });
+    }
+
+    connectSocket();
+
+    return () => {
+      active = false;
+      if (socket) socket.disconnect();
+    };
   }, [sessionId]);
 
   const handleStop = async () => {

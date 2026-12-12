@@ -1,6 +1,6 @@
 const express = require("express");
 const router = express.Router();
-const { db, admin } = require("../middleware/auth");
+const { verifyToken } = require("../middleware/auth");
 const { v4: uuidv4 } = require("uuid");
 const { logger, createTraceLogger } = require("../utils/logger");
 const MeetBot = require("../bot/meetBot");
@@ -18,37 +18,39 @@ const {
   listMeetings,
   getFullMeetingsForUser,
   deleteMeeting,
+  markMeetingShared,
   getShareLink,
   getPdfLink,
   getPdfBuffer,
   generatePdf,
+  saveChatHistory,
 } = require("../services/storageService");
 
-// Optional Auth resolver: extract user from Bearer token
-router.use(async (req, res, next) => {
-  const authHeader = req.headers.authorization;
-  if (authHeader?.startsWith("Bearer ")) {
-    const token = authHeader.split("Bearer ")[1];
-    if (token && token !== "null" && token !== "undefined") {
-      try {
-        req.user = await admin.auth().verifyIdToken(token);
-      } catch (e) {
-        req.user = null;
-      }
-    }
-  }
-  next();
-});
+// Enforce verified Firebase authentication on all /api routes
+router.use(verifyToken);
 
 // In-memory active bot sessions { sessionId: MeetBot }
 const activeBots = new Map();
+
+// Helper used by Socket.IO to verify whether a user owns a session
+async function canAccessSession(userId, sessionId) {
+  if (!userId || !sessionId) return false;
+  const bot = activeBots.get(sessionId);
+  if (bot) return bot.userId === userId;
+
+  const temp = global.tempMeetingData?.[sessionId];
+  if (temp) return temp.userId === userId;
+
+  const saved = await getMeeting(userId, sessionId);
+  return Boolean(saved);
+}
 
 // ─── BOT CONTROL ─────────────────────────────────────────────────────────────
 
 // Start bot
 router.post("/bot/start", async (req, res) => {
   const { meetUrl } = req.body;
-  const userId = req.user?.uid || "test-user";
+  const userId = req.user.uid;
 
   if (!meetUrl?.includes("meet.google.com")) {
     return res.status(400).json({ error: "Invalid Google Meet URL" });
@@ -57,10 +59,10 @@ router.post("/bot/start", async (req, res) => {
   const sessionId = uuidv4();
   const io = req.app.get("io");
 
-  const bot = new MeetBot(sessionId, meetUrl, io);
+  const bot = new MeetBot(sessionId, meetUrl, io, userId);
   activeBots.set(sessionId, bot);
 
-  // Launch async, errors emitted via socket
+  // Launch async, errors emitted via socket and resources cleaned up automatically
   bot.launch().catch((err) => {
     io.to(sessionId).emit("bot-error", { message: err.message });
     activeBots.delete(sessionId);
@@ -69,13 +71,16 @@ router.post("/bot/start", async (req, res) => {
   res.json({ sessionId });
 });
 
-// Stop bot + generate summary (BUT DON'T SAVE YET)
+// Stop bot + generate summary (saved immediately as Firestore draft)
 router.post("/bot/stop", async (req, res) => {
   const { sessionId } = req.body;
-  const userId = req.user?.uid || "test-user";
+  const userId = req.user.uid;
   const bot = activeBots.get(sessionId);
 
   if (!bot) return res.status(404).json({ error: "Session not found" });
+  if (bot.userId && bot.userId !== userId) {
+    return res.status(403).json({ error: "Forbidden: session belongs to another user" });
+  }
 
   const io = req.app.get("io");
   io.to(sessionId).emit("bot-status", { status: "summarizing", message: "Generating AI summary..." });
@@ -96,17 +101,27 @@ router.post("/bot/stop", async (req, res) => {
     const summary = await summarizeTranscript(transcript);
     log.info("Summary generated", { title: summary.title });
 
-    // Store in memory temporarily (don't save to database yet)
+    const createdAt = new Date().toISOString();
+
+    // Persist immediately as a Firestore draft so restarts do not lose unsaved data
+    try {
+      await saveMeeting(userId, sessionId, summary, transcript, { status: "draft" });
+    } catch (draftErr) {
+      log.warn("Draft Firestore save failed; keeping in temp cache", { error: draftErr.message });
+    }
+
+    // Keep fast in-memory copy for immediate preview
     global.tempMeetingData = global.tempMeetingData || {};
     global.tempMeetingData[sessionId] = {
       userId,
       sessionId,
+      status: "draft",
       summary,
       transcript,
-      createdAt: new Date().toISOString(),
+      createdAt,
     };
     
-    log.info("Meeting data stored in memory", { action: "temp_storage" });
+    log.info("Meeting data stored as draft", { action: "temp_storage" });
 
     // Init chatbot session
     initChatSession(sessionId, transcript, summary);
@@ -131,24 +146,26 @@ router.post("/bot/stop", async (req, res) => {
   }
 });
 
-// SAVE meeting to dashboard (user explicitly clicks Save)
+// SAVE meeting to dashboard (promotes draft -> saved)
 router.post("/meetings/:sessionId/save", async (req, res) => {
   const { sessionId } = req.params;
-  const userId = req.user?.uid || "test-user";
+  const userId = req.user.uid;
 
   try {
     const log = createTraceLogger(sessionId, { action: "meeting_save", userId });
 
-    // Get from temp storage or already saved
     let meetingData = null;
-    
+
     if (global.tempMeetingData && global.tempMeetingData[sessionId]) {
-      meetingData = global.tempMeetingData[sessionId];
+      const temp = global.tempMeetingData[sessionId];
+      if (temp.userId !== userId) {
+        return res.status(403).json({ error: "Forbidden: meeting belongs to another user" });
+      }
+      meetingData = temp;
       log.info("Found meeting in temp storage");
     } else {
-      // Try to load from existing saved meetings
       meetingData = await getMeeting(userId, sessionId);
-      if (meetingData) {
+      if (meetingData && meetingData.status !== "draft") {
         log.info("Meeting already saved");
         return res.json({ success: true, message: "Meeting is already saved to dashboard", alreadySaved: true });
       }
@@ -160,11 +177,9 @@ router.post("/meetings/:sessionId/save", async (req, res) => {
 
     log.info("Saving meeting to dashboard (Firestore)");
 
-    // Save to Firestore
-    await saveMeeting(userId, sessionId, meetingData.summary, meetingData.transcript);
+    await saveMeeting(userId, sessionId, meetingData.summary, meetingData.transcript, { status: "saved" });
     log.info("Meeting saved to Firestore");
 
-    // Remove from temp storage
     if (global.tempMeetingData) {
       delete global.tempMeetingData[sessionId];
     }
@@ -178,10 +193,9 @@ router.post("/meetings/:sessionId/save", async (req, res) => {
     });
   } catch (err) {
     logger.error("Save error", { action: "meeting_save_error", sessionId, error: err.message, stack: err.stack });
-    // Even if there's an error, check if the doc was saved
     try {
       const existingData = await getMeeting(userId, sessionId);
-      if (existingData) {
+      if (existingData && existingData.status !== "draft") {
         logger.info("Meeting exists in Firestore despite error, returning success", { action: "meeting_save_recovery", sessionId });
         return res.json({ success: true, message: "Meeting saved (with warnings)", title: existingData.summary?.title });
       }
@@ -195,15 +209,18 @@ router.post("/meetings/:sessionId/save", async (req, res) => {
 router.get("/bot/transcript/:sessionId", (req, res) => {
   const bot = activeBots.get(req.params.sessionId);
   if (!bot) return res.status(404).json({ error: "Session not found" });
+  if (bot.userId && bot.userId !== req.user.uid) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
   res.json({ transcript: bot.getTranscript() });
 });
 
 // ─── MEETINGS HISTORY ─────────────────────────────────────────────────────────
 
-// List all meetings for user
+// List all saved meetings for user
 router.get("/meetings", async (req, res) => {
   try {
-    const userId = req.user?.uid || "test-user";
+    const userId = req.user.uid;
     logger.info("Listing meetings for user", { action: "meetings_list", userId });
     const meetings = await listMeetings(userId);
     res.json({ meetings });
@@ -213,41 +230,38 @@ router.get("/meetings", async (req, res) => {
   }
 });
 
-// Get full meeting data (summary + transcript) from temp storage OR Firestore
+// Get full meeting data (summary + transcript) from temp cache OR Firestore
 router.get("/meetings/:sessionId", async (req, res) => {
   try {
     const sessionId = req.params.sessionId;
-    const userId = req.user?.uid || "test-user";
+    const userId = req.user.uid;
     const log = createTraceLogger(sessionId, { action: "meeting_get", userId });
     log.info("Loading meeting data");
     
-    // First check temp storage (for unsaved meetings) - NO userId check needed
     if (global.tempMeetingData && global.tempMeetingData[sessionId]) {
-      const data = { ...global.tempMeetingData[sessionId] };
-      data._saved = false;
+      const temp = global.tempMeetingData[sessionId];
+      if (temp.userId !== userId) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
+      const data = { ...temp, _saved: temp.status === "saved" };
       log.info("Loaded from temp storage");
       return res.json(data);
     }
     
-    // Try saved meetings (requires userId match)
-    log.info("Checking Firestore for saved meeting");
+    log.info("Checking Firestore for meeting");
     const data = await getMeeting(userId, sessionId);
     
     if (data) {
-      data._saved = true;
+      data._saved = data.status !== "draft";
       log.info("Loaded from Firestore");
       return res.json(data);
     }
     
-    // Not found anywhere
-    log.warn("Meeting not found", {
-      tempSessions: global.tempMeetingData ? Object.keys(global.tempMeetingData) : "none"
-    });
-    
+    log.warn("Meeting not found");
     return res.status(404).json({ 
       error: "Meeting not found", 
       sessionId: sessionId,
-      hint: "The meeting may have been cleared from memory."
+      hint: "The meeting may have been cleared or belongs to another account."
     });
   } catch (err) {
     logger.error("Get meeting error", { action: "meeting_get_error", sessionId: req.params.sessionId, error: err.message });
@@ -258,10 +272,18 @@ router.get("/meetings/:sessionId", async (req, res) => {
 // Delete meeting
 router.delete("/meetings/:sessionId", async (req, res) => {
   try {
-    const userId = req.user?.uid || "test-user";
+    const userId = req.user.uid;
     const sessionId = req.params.sessionId;
     const log = createTraceLogger(sessionId, { action: "meeting_delete", userId });
     log.info("Deleting meeting");
+
+    if (global.tempMeetingData && global.tempMeetingData[sessionId]) {
+      if (global.tempMeetingData[sessionId].userId !== userId) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
+      delete global.tempMeetingData[sessionId];
+    }
+
     await deleteMeeting(userId, sessionId);
     clearChatSession(sessionId);
     log.info("Meeting deleted successfully");
@@ -278,7 +300,7 @@ router.delete("/meetings/:sessionId", async (req, res) => {
 router.post("/meetings/:sessionId/chat", async (req, res) => {
   const { message } = req.body;
   const { sessionId } = req.params;
-  const userId = req.user?.uid || "test-user";
+  const userId = req.user.uid;
 
   if (!message?.trim()) return res.status(400).json({ error: "Message is required" });
 
@@ -286,21 +308,34 @@ router.post("/meetings/:sessionId/chat", async (req, res) => {
     const log = createTraceLogger(sessionId, { action: "chat_meeting", userId });
     log.info("Chat message received", { messageLength: message.length });
 
-    // Load transcript + summary if session not in memory (e.g. after server restart)
-    if (!getChatHistory(sessionId).length) {
-      const data = await getMeeting(userId, sessionId);
-      if (!data) return res.status(404).json({ error: "Meeting not found" });
-      initChatSession(sessionId, data.transcript, data.summary);
+    let data = null;
+    if (global.tempMeetingData && global.tempMeetingData[sessionId]) {
+      if (global.tempMeetingData[sessionId].userId !== userId) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
+      data = global.tempMeetingData[sessionId];
+    } else {
+      data = await getMeeting(userId, sessionId);
     }
 
-    // Get transcript + summary for context (already in memory after init)
-    const data = await getMeeting(userId, sessionId);
+    if (!data) return res.status(404).json({ error: "Meeting not found" });
+
+    if (!getChatHistory(sessionId).length) {
+      initChatSession(sessionId, data.transcript, data.summary, data.chatHistory || []);
+    }
+
     const result = await chatWithMeeting(
       sessionId,
       message,
-      data?.transcript || [],
-      data?.summary || null
+      data.transcript || [],
+      data.summary || null,
+      data.chatHistory || []
     );
+
+    await saveChatHistory(userId, sessionId, result.messages);
+    if (global.tempMeetingData?.[sessionId]?.userId === userId) {
+      global.tempMeetingData[sessionId].chatHistory = result.messages;
+    }
 
     res.json(result);
   } catch (err) {
@@ -309,9 +344,25 @@ router.post("/meetings/:sessionId/chat", async (req, res) => {
   }
 });
 
-// Get chat history for a meeting
-router.get("/meetings/:sessionId/chat", (req, res) => {
-  const history = getChatHistory(req.params.sessionId);
+// Get chat history for a meeting (hydrates from Firestore after server restart)
+router.get("/meetings/:sessionId/chat", async (req, res) => {
+  const { sessionId } = req.params;
+  const userId = req.user.uid;
+
+  const tempOwner = global.tempMeetingData?.[sessionId]?.userId;
+  if (tempOwner && tempOwner !== userId) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
+
+  let history = getChatHistory(sessionId);
+  if (!history.length) {
+    const saved = tempOwner === userId ? global.tempMeetingData[sessionId] : await getMeeting(userId, sessionId);
+    if (saved && Array.isArray(saved.chatHistory) && saved.chatHistory.length > 0) {
+      initChatSession(sessionId, saved.transcript || [], saved.summary || null, saved.chatHistory);
+      history = saved.chatHistory;
+    }
+  }
+
   res.json({ messages: history });
 });
 
@@ -320,7 +371,7 @@ router.get("/meetings/:sessionId/chat", (req, res) => {
 // Send message across all user meetings
 router.post("/chat/global", async (req, res) => {
   const { message, history } = req.body;
-  const userId = req.user?.uid || "test-user";
+  const userId = req.user.uid;
 
   if (!message?.trim()) {
     return res.status(400).json({ error: "Message is required" });
@@ -339,11 +390,27 @@ router.post("/chat/global", async (req, res) => {
 
 // ─── SHARE + PDF ──────────────────────────────────────────────────────────────
 
-// Generate share link
+// Generate share link (explicitly marks meeting as public-shareable)
 router.post("/meetings/:sessionId/share", async (req, res) => {
   try {
-    const userId = req.user?.uid || "test-user";
-    const url = await getShareLink(userId, req.params.sessionId);
+    const userId = req.user.uid;
+    const { sessionId } = req.params;
+
+    if (global.tempMeetingData && global.tempMeetingData[sessionId]) {
+      const temp = global.tempMeetingData[sessionId];
+      if (temp.userId !== userId) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
+      await saveMeeting(userId, sessionId, temp.summary, temp.transcript, { status: "saved", isShared: true });
+      delete global.tempMeetingData[sessionId];
+    }
+
+    const shared = await markMeetingShared(userId, sessionId);
+    if (!shared) {
+      return res.status(404).json({ error: "Meeting not found" });
+    }
+
+    const url = await getShareLink(userId, sessionId);
     res.json({ url });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -353,9 +420,12 @@ router.post("/meetings/:sessionId/share", async (req, res) => {
 // Get PDF download link
 router.get("/meetings/:sessionId/pdf", async (req, res) => {
   try {
-    const userId = req.user?.uid || "test-user";
+    const userId = req.user.uid;
     const { sessionId } = req.params;
     
+    const hasAccess = await canAccessSession(userId, sessionId);
+    if (!hasAccess) return res.status(404).json({ error: "PDF not found" });
+
     let url = await getPdfLink(userId, sessionId);
     if (!url) return res.status(404).json({ error: "PDF not found" });
     res.json({ url });
@@ -367,7 +437,7 @@ router.get("/meetings/:sessionId/pdf", async (req, res) => {
 // Download PDF file
 router.get("/meetings/:sessionId/pdf/download", async (req, res) => {
   try {
-    const userId = req.user?.uid || "test-user";
+    const userId = req.user.uid;
     const pdfBuffer = await getPdfBuffer(userId, req.params.sessionId);
     if (!pdfBuffer) return res.status(404).json({ error: "PDF not found" });
     
@@ -381,4 +451,5 @@ router.get("/meetings/:sessionId/pdf/download", async (req, res) => {
   }
 });
 
+router.canAccessSession = canAccessSession;
 module.exports = router;

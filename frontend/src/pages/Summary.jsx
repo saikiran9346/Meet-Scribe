@@ -151,6 +151,9 @@ export default function Summary() {
         const response = await fetch(fullUrl, {
           headers: { Authorization: `Bearer ${await auth.currentUser?.getIdToken()}` },
         });
+        if (!response.ok) {
+          throw new Error("PDF could not be generated for this meeting.");
+        }
         const blob = await response.blob();
         const downloadUrl = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -365,7 +368,7 @@ export default function Summary() {
             <div className="chat-tab">
               <h3 className="chat-tab__title">Chat about this meeting</h3>
               <p className="chat-tab__subtitle">
-                Powered by LangChain + Gemini — remembers your entire conversation history
+                Powered by Groq LLaMA — grounded in your meeting transcript &amp; persisted memory
               </p>
             </div>
             <MeetingChatbot sessionId={sessionId} />
